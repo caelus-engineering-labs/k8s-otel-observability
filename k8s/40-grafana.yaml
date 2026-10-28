@@ -1,0 +1,226 @@
+# Grafana, ready to use: Prometheus, Tempo and Loki are already added and
+# linked to each other, and the "Shop, live" dashboard is the home page.
+#
+#   trace  -> its logs     (Tempo: "Logs for this span")
+#   log    -> its trace    (Loki: the trace_id field links to Tempo)
+#   graph  -> a trace      (Prometheus: exemplar dots on the latency graph)
+#
+# Anyone who opens it is an admin, without logging in. Fine for a laptop lab,
+# never for anything shared.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana
+  namespace: otel-demo
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        url: http://prometheus:9090
+        isDefault: true
+        jsonData:
+          httpMethod: POST
+          exemplarTraceIdDestinations:
+            - { name: trace_id, datasourceUid: tempo }
+
+      - name: Tempo
+        uid: tempo
+        type: tempo
+        url: http://tempo:3200
+        jsonData:
+          tracesToLogsV2:
+            datasourceUid: loki
+            filterByTraceID: true
+            spanStartTimeShift: -1m
+            spanEndTimeShift: 1m
+            tags:
+              - { key: service.name, value: service_name }
+          tracesToMetrics:
+            datasourceUid: prometheus
+            tags:
+              - { key: service.name, value: service }
+            queries:
+              - name: Requests per second
+                query: sum(rate(traces_spanmetrics_calls_total{$$__tags}[1m]))
+          nodeGraph: { enabled: true }
+          lokiSearch: { datasourceUid: loki }
+          streamingEnabled: { search: true }
+
+      - name: Loki
+        uid: loki
+        type: loki
+        url: http://loki:3100
+        jsonData:
+          derivedFields:
+            - name: trace_id
+              matcherType: label            # the trace_id travels with each line
+              matcherRegex: trace_id
+              datasourceUid: tempo
+              url: $${__value.raw}
+              urlDisplayLabel: View trace
+
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: shop
+        type: file
+        options:
+          path: /var/lib/grafana/dashboards
+
+  shop-live.json: |
+    {
+      "uid": "shop-live",
+      "title": "Shop, live",
+      "description": "The shop's traffic as OpenTelemetry sees it: rates, errors and latency from the traces, failed and slow traces, and every access log line.",
+      "tags": ["opentelemetry"],
+      "editable": true,
+      "refresh": "5s",
+      "time": { "from": "now-15m", "to": "now" },
+      "schemaVersion": 39,
+      "panels": [
+        {
+          "type": "stat", "title": "Requests / s", "gridPos": { "x": 0, "y": 0, "w": 5, "h": 4 },
+          "description": "Requests reaching the frontend, per second.",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 1 } },
+          "options": { "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [{ "refId": "A", "expr": "sum(rate(traces_spanmetrics_calls_total{service=\"frontend\"}[1m]))" }]
+        },
+        {
+          "type": "stat", "title": "Failed requests", "gridPos": { "x": 5, "y": 0, "w": 5, "h": 4 },
+          "description": "Share of frontend requests that failed (5xx).",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "percentunit", "decimals": 1,
+            "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 0.01 }, { "color": "red", "value": 0.05 }] } } },
+          "options": { "graphMode": "area", "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [{ "refId": "A", "expr": "(sum(rate(traces_spanmetrics_calls_total{service=\"frontend\", status_code=\"STATUS_CODE_ERROR\"}[1m])) or vector(0)) / sum(rate(traces_spanmetrics_calls_total{service=\"frontend\"}[1m]))" }]
+        },
+        {
+          "type": "stat", "title": "p95 latency", "gridPos": { "x": 10, "y": 0, "w": 5, "h": 4 },
+          "description": "95% of frontend requests are answered within this time.",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "s", "decimals": 2 } },
+          "options": { "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [{ "refId": "A", "expr": "histogram_quantile(0.95, sum by (le) (rate(traces_spanmetrics_latency_bucket{service=\"frontend\"}[1m])))" }]
+        },
+        {
+          "type": "stat", "title": "Orders / s", "gridPos": { "x": 15, "y": 0, "w": 4, "h": 4 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 2 } },
+          "options": { "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [{ "refId": "A", "expr": "sum(rate(traces_spanmetrics_calls_total{service=\"frontend\", span_name=\"POST /api/orders\"}[1m]))" }]
+        },
+        {
+          "type": "stat", "title": "Open connections", "gridPos": { "x": 19, "y": 0, "w": 5, "h": 4 },
+          "description": "Client connections open at the frontend nginx right now (from its stub_status, read by the collector).",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "options": { "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+          "targets": [{ "refId": "A", "expr": "sum(nginx_connections_current{job=\"frontend\", state=\"active\"})" }]
+        },
+
+        {
+          "type": "timeseries", "title": "Requests per second, by service", "gridPos": { "x": 0, "y": 4, "w": 8, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } } },
+          "targets": [{ "refId": "A", "expr": "sum by (service) (rate(traces_spanmetrics_calls_total[1m]))", "legendFormat": "{{service}}" }]
+        },
+        {
+          "type": "timeseries", "title": "Failed requests, by service", "gridPos": { "x": 8, "y": 4, "w": 8, "h": 8 },
+          "description": "A payments failure fails orders and the frontend too: the same request, seen by each service.",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "custom": { "fillOpacity": 10 } } },
+          "targets": [{ "refId": "A", "legendFormat": "{{service}}",
+            "expr": "(sum by (service) (rate(traces_spanmetrics_calls_total{status_code=\"STATUS_CODE_ERROR\"}[1m])) or sum by (service) (rate(traces_spanmetrics_calls_total[1m])) * 0) / sum by (service) (rate(traces_spanmetrics_calls_total[1m]))" }]
+        },
+        {
+          "type": "timeseries", "title": "p95 latency, by service", "gridPos": { "x": 16, "y": 4, "w": 8, "h": 8 },
+          "description": "The dots are exemplars: individual requests. Hover over one and follow its trace_id to Tempo.",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 10 } } },
+          "targets": [{ "refId": "A", "exemplar": true, "legendFormat": "{{service}}",
+            "expr": "histogram_quantile(0.95, sum by (service, le) (rate(traces_spanmetrics_latency_bucket[1m])))" }]
+        },
+
+        {
+          "type": "timeseries", "title": "Frontend requests, by endpoint", "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } } },
+          "targets": [{ "refId": "A", "expr": "sum by (span_name) (rate(traces_spanmetrics_calls_total{service=\"frontend\"}[1m]))", "legendFormat": "{{span_name}}" }]
+        },
+        {
+          "type": "timeseries", "title": "Frontend responses, by status code", "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+          "description": "404s are products that do not exist (the client's mistake), 502s are payments failing (the shop's).",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10, "stacking": { "mode": "normal" } } } },
+          "targets": [{ "refId": "A", "expr": "sum by (http_status_code) (rate(traces_spanmetrics_calls_total{service=\"frontend\"}[1m]))", "legendFormat": "{{http_status_code}}" }]
+        },
+
+        {
+          "type": "table", "title": "Failed requests: latest traces", "gridPos": { "x": 0, "y": 20, "w": 12, "h": 9 },
+          "description": "Click a trace ID to open the whole request, across every service it touched.",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "targets": [{ "refId": "A", "queryType": "traceql", "query": "{ resource.service.name = \"frontend\" && status = error }", "limit": 20, "tableType": "traces" }]
+        },
+        {
+          "type": "table", "title": "Slow requests (over 500ms): latest traces", "gridPos": { "x": 12, "y": 20, "w": 12, "h": 9 },
+          "description": "Open one and see which service the time went to.",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "targets": [{ "refId": "A", "queryType": "traceql", "query": "{ resource.service.name = \"frontend\" && duration > 500ms }", "limit": 20, "tableType": "traces" }]
+        },
+
+        {
+          "type": "logs", "title": "Access logs, all services, newest first", "gridPos": { "x": 0, "y": 29, "w": 24, "h": 12 },
+          "description": "Click a line, then 'View trace' next to its trace_id.",
+          "datasource": { "type": "loki", "uid": "loki" },
+          "options": { "showTime": true, "showLabels": true, "wrapLogMessage": true, "sortOrder": "Descending", "enableLogDetails": true },
+          "targets": [{ "refId": "A", "expr": "{service_name=~\".+\"}" }]
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: grafana }
+  template:
+    metadata:
+      labels: { app: grafana }
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:13.2.4
+          env:
+            - { name: GF_AUTH_ANONYMOUS_ENABLED, value: "true" }
+            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Admin }
+            - { name: GF_AUTH_DISABLE_LOGIN_FORM, value: "true" }
+            - { name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: /var/lib/grafana/dashboards/shop-live.json }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false" }
+            - { name: GF_NEWS_NEWS_FEED_ENABLED, value: "false" }
+          ports: [{ containerPort: 3000 }]
+          readinessProbe: { httpGet: { path: /api/health, port: 3000 } }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 512Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /etc/grafana/provisioning/datasources/datasources.yaml, subPath: datasources.yaml }
+            - { name: conf, mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml, subPath: dashboards.yaml }
+            - { name: conf, mountPath: /var/lib/grafana/dashboards/shop-live.json, subPath: shop-live.json }
+      volumes:
+        - { name: conf, configMap: { name: grafana } }
+---
+# Published on localhost by Docker Desktop: http://localhost:3000
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: otel-demo
+spec:
+  type: LoadBalancer
+  selector: { app: grafana }
+  ports: [{ port: 3000 }]

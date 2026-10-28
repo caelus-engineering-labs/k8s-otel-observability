@@ -1,0 +1,114 @@
+# The OpenTelemetry Collector: the one place every signal passes through.
+#
+#   traces   nginx --OTLP/gRPC--> collector --> Tempo
+#   logs     nginx --syslog/UDP--> collector (JSON parsed, trace id lifted) --> Loki
+#   metrics  collector reads frontend's stub_status --> Prometheus
+#            (request rates, errors and latencies come from Tempo, see 30-tempo.yaml)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+  namespace: otel-demo
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: 0.0.0.0:4317 }
+          http: { endpoint: 0.0.0.0:4318 }
+
+      # nginx sends each access log line as syslog; its body is the JSON from
+      # log_format otel in 10-shop.yaml.
+      syslog:
+        udp: { listen_address: 0.0.0.0:5514 }
+        protocol: rfc3164
+        operators:
+          # The syslog tag is the service's name.
+          - type: move
+            from: attributes.appname
+            to: resource["service.name"]
+          - type: json_parser
+            parse_from: attributes.message
+            parse_to: attributes.access
+          # Put the trace id where it belongs, so Grafana can jump from a log
+          # line to its trace.
+          - type: trace_parser
+            trace_id: { parse_from: attributes.access.trace_id }
+            span_id: { parse_from: attributes.access.span_id }
+          - type: move
+            from: attributes.message
+            to: body
+          - type: remove
+            field: attributes
+
+      nginx:
+        endpoint: http://frontend:8088/nginx_status
+        collection_interval: 10s
+
+    processors:
+      batch: {}
+      resource/frontend:
+        attributes:
+          - { key: service.name, value: frontend, action: upsert }
+
+    exporters:
+      otlp_grpc/tempo:
+        endpoint: tempo:4317
+        tls: { insecure: true }
+      otlp_http/loki:
+        endpoint: http://loki:3100/otlp
+      otlp_http/prometheus:
+        endpoint: http://prometheus:9090/api/v1/otlp
+
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [otlp_grpc/tempo]
+        logs:
+          receivers: [syslog]
+          processors: [batch]
+          exporters: [otlp_http/loki]
+        metrics:
+          receivers: [nginx]
+          processors: [resource/frontend, batch]
+          exporters: [otlp_http/prometheus]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: otel-collector }
+  template:
+    metadata:
+      labels: { app: otel-collector }
+    spec:
+      containers:
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.162.0
+          args: [--config=/conf/config.yaml]
+          ports:
+            - { containerPort: 4317 }
+            - { containerPort: 4318 }
+            - { containerPort: 5514, protocol: UDP }
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 256Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /conf }
+      volumes:
+        - { name: conf, configMap: { name: otel-collector } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: otel-demo
+spec:
+  selector: { app: otel-collector }
+  ports:
+    - { name: otlp-grpc, port: 4317 }
+    - { name: otlp-http, port: 4318 }
+    - { name: syslog, port: 5514, protocol: UDP }

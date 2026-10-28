@@ -1,0 +1,57 @@
+# Shoppers: a shell script in the official curl image that keeps calling the
+# shop, so the dashboard always has something to show. It runs inside the
+# cluster, so the traffic is the same whatever machine runs the demo.
+#
+# More shoppers, more traffic:
+#   kubectl -n otel-demo set env deployment/loadgen SHOPPERS=20
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loadgen
+  namespace: otel-demo
+data:
+  shop.sh: |
+    #!/bin/sh
+    # Each shopper browses the catalog, looks at a product (6 and 7 do not
+    # exist, so some of those are 404s) and buys about every third time.
+    shop=http://frontend:8088
+    shopper() {
+      while true; do
+        curl -s -o /dev/null "$shop/api/products"
+        curl -s -o /dev/null "$shop/api/products/$((RANDOM % 7 + 1))"
+        if [ $((RANDOM % 3)) -eq 0 ]; then
+          curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+            -d '{"product":1,"qty":1}' "$shop/api/orders"
+        fi
+        sleep "0.$((RANDOM % 5 + 1))"
+      done
+    }
+    shoppers=${SHOPPERS:-5}
+    echo "$shoppers shoppers on $shop"
+    i=0
+    while [ "$i" -lt "$shoppers" ]; do shopper & i=$((i + 1)); done
+    wait
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: loadgen }
+  template:
+    metadata:
+      labels: { app: loadgen }
+    spec:
+      containers:
+        - name: loadgen
+          image: curlimages/curl:8.22.0
+          command: [sh, /scripts/shop.sh]
+          env:
+            - { name: SHOPPERS, value: "5" }
+          resources: { requests: { cpu: 20m, memory: 16Mi }, limits: { memory: 64Mi } }
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts }
+      volumes:
+        - { name: scripts, configMap: { name: loadgen } }

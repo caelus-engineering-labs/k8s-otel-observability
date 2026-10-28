@@ -1,0 +1,300 @@
+# The shop: four services, all the official nginx image with OpenTelemetry built
+# in (the -otel tag ships ngx_otel_module). No application code, only config.
+#
+#   frontend  :8088 (outside)  /api/products, /api/products/{id}  -> catalog
+#                              /api/orders                        -> orders -> payments
+#   catalog   a fixed list of products; ids 6 and up are 404s
+#   orders    passes each order to payments
+#   payments  a few lines of njs (also in the official image): usually quick,
+#             sometimes slow, now and then the card network is down (502)
+#
+# Every service sends a span per request to the collector (OTLP/gRPC) and its
+# access log, with the trace id in it, as syslog. The W3C traceparent header
+# goes along with each proxied request, so one order is one trace across all
+# three services.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-nginx
+  namespace: otel-demo
+data:
+  # Shared by all four: tracing, the JSON access log and the health endpoints.
+  otel.conf: |
+    otel_exporter {
+        endpoint otel-collector:4317;
+    }
+    otel_trace on;
+    otel_trace_context propagate;   # read traceparent if the caller sent one, pass it on
+    otel_resource_attr service.namespace shop;
+
+    log_format otel escape=json '{"method":"$request_method","path":"$request_uri",'
+        '"status":$status,"duration_s":$request_time,"upstream":"$upstream_addr",'
+        '"trace_id":"$otel_trace_id","span_id":"$otel_span_id"}';
+    access_log /dev/stdout otel;
+    default_type application/json;
+
+  health.conf: |
+    location = /healthz {
+        otel_trace off;
+        access_log off;
+        return 200 "ok\n";
+    }
+
+  frontend.conf: |
+    load_module modules/ngx_otel_module.so;
+    events {}
+    http {
+        include otel.conf;
+        otel_service_name frontend;
+        access_log syslog:server=otel-collector:5514,tag=frontend,nohostname otel;
+
+        server {
+            listen 8080;
+            include health.conf;
+            location = /nginx_status {   # read by the collector for connection metrics
+                otel_trace off;
+                access_log off;
+                stub_status;
+            }
+
+            location = / {
+                otel_span_name "$request_method /";
+                return 200 '{"try":["GET /api/products","GET /api/products/{1..7}","POST /api/orders"]}\n';
+            }
+            location = /api/products {
+                otel_span_name "$request_method /api/products";
+                proxy_pass http://catalog:8080/products;
+            }
+            location /api/products/ {
+                otel_span_name "$request_method /api/products/{id}";
+                proxy_pass http://catalog:8080/products/;
+            }
+            location = /api/orders {
+                otel_span_name "$request_method /api/orders";
+                proxy_pass http://orders:8080/orders;
+            }
+        }
+    }
+
+  catalog.conf: |
+    load_module modules/ngx_otel_module.so;
+    events {}
+    http {
+        include otel.conf;
+        otel_service_name catalog;
+        access_log syslog:server=otel-collector:5514,tag=catalog,nohostname otel;
+
+        server {
+            listen 8080;
+            include health.conf;
+
+            location = /products {
+                otel_span_name "$request_method /products";
+                return 200 '[{"id":1,"name":"Laptop"},{"id":2,"name":"Phone"},{"id":3,"name":"Monitor"},{"id":4,"name":"Keyboard"},{"id":5,"name":"Mouse"}]\n';
+            }
+            location ~ ^/products/([1-5])$ {
+                otel_span_name "$request_method /products/{id}";
+                return 200 '{"id":$1,"in_stock":true}\n';
+            }
+            location /products/ {
+                otel_span_name "$request_method /products/{id}";
+                return 404 '{"error":"no such product"}\n';
+            }
+        }
+    }
+
+  orders.conf: |
+    load_module modules/ngx_otel_module.so;
+    events {}
+    http {
+        include otel.conf;
+        otel_service_name orders;
+        access_log syslog:server=otel-collector:5514,tag=orders,nohostname otel;
+
+        server {
+            listen 8080;
+            include health.conf;
+
+            location = /orders {
+                otel_span_name "$request_method /orders";
+                proxy_pass http://payments:8080/charge;
+            }
+        }
+    }
+
+  payments.conf: |
+    load_module modules/ngx_otel_module.so;
+    load_module modules/ngx_http_js_module.so;
+    events {}
+    http {
+        include otel.conf;
+        otel_service_name payments;
+        access_log syslog:server=otel-collector:5514,tag=payments,nohostname otel;
+        js_import payments.js;
+
+        server {
+            listen 8080;
+            include health.conf;
+
+            location = /charge {
+                otel_span_name "$request_method /charge";
+                js_content payments.charge;
+            }
+        }
+    }
+
+  payments.js: |
+    // A pretend card processor. 90% of charges take 20-100ms, 10% take
+    // 0.8-1.5s, and 5% fail because "the card network" is down.
+    function charge(r) {
+        var slow = Math.random() < 0.10;
+        var delay = slow ? 800 + Math.random() * 700 : 20 + Math.random() * 80;
+        setTimeout(function () {
+            if (Math.random() < 0.05) {
+                r.return(502, '{"error":"card network unavailable"}\n');
+            } else {
+                r.return(201, '{"status":"paid"}\n');
+            }
+        }, delay);
+    }
+    export default { charge };
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: frontend }
+  template:
+    metadata:
+      labels: { app: frontend }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.30.5-otel
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          resources: { requests: { cpu: 20m, memory: 16Mi }, limits: { memory: 64Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /etc/nginx/nginx.conf, subPath: frontend.conf }
+            - { name: conf, mountPath: /etc/nginx/otel.conf, subPath: otel.conf }
+            - { name: conf, mountPath: /etc/nginx/health.conf, subPath: health.conf }
+      volumes:
+        - { name: conf, configMap: { name: shop-nginx } }
+---
+# On Docker Desktop's Kubernetes a LoadBalancer Service is published on
+# localhost, so the shop answers at http://localhost:8088 with no port-forward.
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: otel-demo
+spec:
+  type: LoadBalancer
+  selector: { app: frontend }
+  ports: [{ port: 8088, targetPort: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: catalog }
+  template:
+    metadata:
+      labels: { app: catalog }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.30.5-otel
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          resources: { requests: { cpu: 20m, memory: 16Mi }, limits: { memory: 64Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /etc/nginx/nginx.conf, subPath: catalog.conf }
+            - { name: conf, mountPath: /etc/nginx/otel.conf, subPath: otel.conf }
+            - { name: conf, mountPath: /etc/nginx/health.conf, subPath: health.conf }
+      volumes:
+        - { name: conf, configMap: { name: shop-nginx } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog
+  namespace: otel-demo
+spec:
+  selector: { app: catalog }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: orders }
+  template:
+    metadata:
+      labels: { app: orders }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.30.5-otel
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          resources: { requests: { cpu: 20m, memory: 16Mi }, limits: { memory: 64Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /etc/nginx/nginx.conf, subPath: orders.conf }
+            - { name: conf, mountPath: /etc/nginx/otel.conf, subPath: otel.conf }
+            - { name: conf, mountPath: /etc/nginx/health.conf, subPath: health.conf }
+      volumes:
+        - { name: conf, configMap: { name: shop-nginx } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+  namespace: otel-demo
+spec:
+  selector: { app: orders }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: payments }
+  template:
+    metadata:
+      labels: { app: payments }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.30.5-otel
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          resources: { requests: { cpu: 20m, memory: 16Mi }, limits: { memory: 64Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /etc/nginx/nginx.conf, subPath: payments.conf }
+            - { name: conf, mountPath: /etc/nginx/otel.conf, subPath: otel.conf }
+            - { name: conf, mountPath: /etc/nginx/health.conf, subPath: health.conf }
+            - { name: conf, mountPath: /etc/nginx/payments.js, subPath: payments.js }
+      volumes:
+        - { name: conf, configMap: { name: shop-nginx } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments
+  namespace: otel-demo
+spec:
+  selector: { app: payments }
+  ports: [{ port: 8080 }]

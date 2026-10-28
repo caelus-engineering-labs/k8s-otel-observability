@@ -1,0 +1,77 @@
+# Loki stores the logs. The collector sends them over OTLP: service.name becomes
+# the service_name label, and each line keeps its trace_id, which Grafana turns
+# into a link to the trace. Storage is an emptyDir, as for Tempo.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki
+  namespace: otel-demo
+data:
+  loki.yaml: |
+    auth_enabled: false
+    server:
+      http_listen_port: 3100
+      log_level: warn
+
+    common:
+      path_prefix: /loki
+      replication_factor: 1
+      ring:
+        kvstore: { store: inmemory }
+      storage:
+        filesystem:
+          chunks_directory: /loki/chunks
+          rules_directory: /loki/rules
+
+    schema_config:
+      configs:
+        - from: "2024-01-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index: { prefix: index_, period: 24h }
+
+    limits_config:
+      allow_structured_metadata: true   # where the trace_id of each line goes
+      volume_enabled: true
+
+    pattern_ingester:
+      enabled: true                     # for Grafana's Logs Drilldown
+
+    analytics:
+      reporting_enabled: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: loki }
+  template:
+    metadata:
+      labels: { app: loki }
+    spec:
+      containers:
+        - name: loki
+          image: grafana/loki:3.7.8
+          args: [-config.file=/conf/loki.yaml]
+          ports: [{ containerPort: 3100 }]
+          readinessProbe: { httpGet: { path: /ready, port: 3100 }, initialDelaySeconds: 10 }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 512Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /conf }
+            - { name: data, mountPath: /loki }
+      volumes:
+        - { name: conf, configMap: { name: loki } }
+        - { name: data, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+  namespace: otel-demo
+spec:
+  selector: { app: loki }
+  ports: [{ port: 3100 }]

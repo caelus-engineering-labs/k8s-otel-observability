@@ -1,0 +1,55 @@
+# Prometheus stores the metrics. It scrapes nothing itself: Tempo pushes the
+# span metrics (remote write) and the collector pushes nginx's (OTLP).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus
+  namespace: otel-demo
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+    storage:
+      tsdb:
+        out_of_order_time_window: 10m   # pushed samples may arrive a little late
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: otel-demo
+spec:
+  selector:
+    matchLabels: { app: prometheus }
+  template:
+    metadata:
+      labels: { app: prometheus }
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.15.0
+          args:
+            - --config.file=/conf/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=1d
+            - --web.enable-remote-write-receiver   # for Tempo
+            - --web.enable-otlp-receiver           # for the collector
+            - --enable-feature=exemplar-storage    # trace ids on the latency graphs
+          ports: [{ containerPort: 9090 }]
+          readinessProbe: { httpGet: { path: /-/ready, port: 9090 } }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 512Mi } }
+          volumeMounts:
+            - { name: conf, mountPath: /conf }
+            - { name: data, mountPath: /prometheus }
+      volumes:
+        - { name: conf, configMap: { name: prometheus } }
+        - { name: data, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: otel-demo
+spec:
+  selector: { app: prometheus }
+  ports: [{ port: 9090 }]

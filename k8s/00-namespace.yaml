@@ -1,0 +1,5 @@
+# Everything lives here, so `kubectl delete namespace otel-demo` removes it all.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: otel-demo
